@@ -1,6 +1,6 @@
 {
   "name": "nexus-assignments-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Read-only Union Nexus MCP with browser-assisted sign-in",
   "type": "module",
   "bin": {
@@ -10,6 +10,7 @@
     "bin/",
     "server.py",
     "nexus_login.py",
+    "nexus_auth.py",
     "requirements.txt",
     "requirements-login.txt",
     "README.md",
