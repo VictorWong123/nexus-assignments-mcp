@@ -195,6 +195,7 @@ class HostedLinkTest(unittest.TestCase):
         config = {
             **CONFIG,
             "self_service": True,
+            "preview_restricted": True,
         }
         tokens = []
 
@@ -203,6 +204,10 @@ class HostedLinkTest(unittest.TestCase):
             return {"proof": "proof.payload"}
 
         with (
+            patch.dict(
+                nexus_login.os.environ,
+                {"NEXUS_PREVIEW_SETUP_CODE": "preview-code"},
+            ),
             patch.object(nexus_login, "build_opener", return_value=opener),
             patch.object(nexus_login, "_hosted_request", side_effect=hosted_request),
             patch.object(
@@ -215,10 +220,26 @@ class HostedLinkTest(unittest.TestCase):
         self.assertEqual(observed["proof_request"][0], "/enroll/proof")
         self.assertEqual(
             observed["proof_request"][1]["payload"],
-            {"challenge": "challenge.payload", "token": "a" * 32},
+            {
+                "challenge": "challenge.payload",
+                "token": "a" * 32,
+                "preview_setup_code": "preview-code",
+            },
         )
         self.assertEqual(observed["proof"], "proof.payload")
         self.assertEqual(page.label, (nexus_login.ENROLLMENT_PROOF_LABEL, True))
+
+    def test_preview_code_is_required_before_oauth_or_union_sign_in(self):
+        config = {**CONFIG, "self_service": True, "preview_restricted": True}
+        with (
+            patch.dict(nexus_login.os.environ, {}, clear=True),
+            patch.object(nexus_login, "build_opener") as opener,
+        ):
+            with self.assertRaisesRegex(
+                nexus_login.LoginError, "NEXUS_PREVIEW_SETUP_CODE"
+            ):
+                nexus_login._oauth_access_token(config, object(), [])
+        opener.assert_not_called()
 
     def test_link_preflights_invite_before_opening_union_login(self):
         with (
@@ -363,6 +384,107 @@ class HostedLinkTest(unittest.TestCase):
             opened,
             ["https://chatgpt.com/plugins", "https://claude.ai/", "closed"],
         )
+
+    def test_self_service_hands_off_to_pinned_regular_browser(self):
+        context = object()
+        browser = SimpleNamespace(
+            new_context=lambda: context,
+            close=lambda: None,
+        )
+
+        class Manager:
+            def __enter__(self):
+                return SimpleNamespace()
+
+            def __exit__(self, *_args):
+                return None
+
+        def authorize(_config, received_context, tokens):
+            self.assertIs(received_context, context)
+            tokens.append("a" * 32)
+            return "access"
+
+        calls = []
+
+        def request(path, **kwargs):
+            calls.append((path, kwargs))
+            if path == "/link/handoff":
+                return {"token": "h" * 48}
+            return {"linked": True}
+
+        config = {
+            "self_service": True,
+            "browser_handoff_url": nexus_login.HOSTED_BASE_URL + "/browser/continue",
+        }
+        sensitive_urls = []
+        with (
+            patch("playwright.sync_api.sync_playwright", return_value=Manager()),
+            patch.object(nexus_login, "_launch_browser", return_value=browser),
+            patch.object(nexus_login, "_confirm_link"),
+            patch.object(nexus_login, "_oauth_access_token", side_effect=authorize),
+            patch.object(nexus_login, "_hosted_request", side_effect=request),
+            patch.object(
+                nexus_login,
+                "_macos_sensitive_browser_opener",
+                return_value=sensitive_urls.append,
+            ),
+            patch.object(nexus_login.webbrowser, "open") as subprocess_browser,
+            patch.object(nexus_login.sys.stdin, "isatty", return_value=False),
+        ):
+            nexus_login._self_service_link(config)
+
+        self.assertEqual(
+            calls,
+            [
+                (
+                    "/link",
+                    {
+                        "method": "PUT",
+                        "access_token": "access",
+                        "payload": {"token": "a" * 32},
+                    },
+                ),
+                (
+                    "/link/handoff",
+                    {"method": "POST", "access_token": "access"},
+                ),
+            ],
+        )
+        subprocess_browser.assert_not_called()
+        self.assertEqual(len(sensitive_urls), 1)
+        opened_url = sensitive_urls[0]
+        self.assertEqual(urlsplit(opened_url).netloc, urlsplit(nexus_login.HOSTED_BASE_URL).netloc)
+        self.assertFalse(urlsplit(opened_url).query)
+        self.assertEqual(
+            parse_qs(urlsplit(opened_url).fragment),
+            {"t": ["h" * 48]},
+        )
+
+    def test_sensitive_browser_handoff_fails_closed_off_macos(self):
+        with (
+            patch.object(nexus_login.sys, "platform", "linux"),
+            self.assertRaisesRegex(nexus_login.LoginError, "requires macOS"),
+        ):
+            nexus_login._macos_sensitive_browser_opener()
+
+    def test_browser_handoff_rejects_unpinned_provider_urls(self):
+        base = {
+            "browser_handoff_url": nexus_login.HOSTED_BASE_URL + "/browser/continue"
+        }
+        self.assertIn("t=", nexus_login._browser_handoff_url(base, "h" * 48))
+        for url in (
+            "https://evil.example/browser/continue",
+            nexus_login.HOSTED_BASE_URL.replace("https:", "http:") + "/browser/continue",
+            nexus_login.HOSTED_BASE_URL + "/browser/consent",
+            nexus_login.HOSTED_BASE_URL + "/browser/continue?next=https://evil.example",
+            nexus_login.HOSTED_BASE_URL + "/browser/continue#t=untrusted",
+        ):
+            with self.subTest(url=url), self.assertRaisesRegex(
+                nexus_login.LoginError, "invalid browser handoff"
+            ):
+                nexus_login._browser_handoff_url(
+                    {"browser_handoff_url": url}, "h" * 48
+                )
 
     def test_self_service_unlink_uses_verified_setup_browser(self):
         closed = []

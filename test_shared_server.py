@@ -9,6 +9,7 @@ import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 from fastmcp.server.auth.providers.jwt import RSAKeyPair
@@ -36,10 +37,16 @@ class FakeVault:
             connector_key="connector-key-that-is-at-least-32-bytes",
             identity_key="identity-key-that-is-at-least-32-bytes",
             identity_overrides={},
+            preview_setup_secret_sha256="",
+            browser_handoff_enabled=False,
+            browser_handoff_flow_id="",
+            browser_handoff_app_id="TPA" + "a" * 24,
+            browser_handoff_plugin_url="https://chatgpt.com/plugins",
         )
         self.expected = {"owner-subject": 101, "friend-subject": 202}
         self.tokens = {}
         self.failure = None
+        self.handoff_login_ids = []
 
     def expected_moodle_user_id(self, subject):
         return self.expected.get(subject)
@@ -69,6 +76,12 @@ class FakeVault:
         if self.failure:
             raise self.failure
         self.tokens.pop(subject, None)
+
+    def browser_handoff_token(self, login_id):
+        if self.failure:
+            raise self.failure
+        self.handoff_login_ids.append(login_id)
+        return "h" * 48
 
 
 def _import_shared_server():
@@ -187,8 +200,75 @@ class SharedServerTest(unittest.TestCase):
         payload = response.json()
         self.assertEqual(payload["client_id"], SHARED_ENV["NEXUS_LINK_CLIENT_ID"])
         self.assertEqual(payload["scope"], self.shared.LINK_SCOPE)
+        self.assertNotIn("preview_restricted", payload)
         self.assertNotIn("management", json.dumps(payload).lower())
         self.assertEqual(response.headers["cache-control"], "no-store")
+
+        self.vault.config.preview_setup_secret_sha256 = hashlib.sha256(
+            b"preview-code"
+        ).hexdigest()
+        restricted = asyncio.run(
+            self.request("GET", self.shared.LINK_PATH + "/config")
+        )
+        self.assertIs(restricted.json()["preview_restricted"], True)
+
+        self.vault.config.browser_handoff_enabled = True
+        self.vault.config.browser_handoff_flow_id = "handoff-flow"
+        handoff = asyncio.run(
+            self.request("GET", self.shared.LINK_PATH + "/config")
+        ).json()["browser_handoff_url"]
+        self.assertEqual(
+            handoff,
+            self.shared.PUBLIC_BASE_URL + self.shared.BROWSER_CONTINUE_PATH,
+        )
+
+    def test_browser_handoff_carries_only_read_consent_for_configured_client(self):
+        self.vault.config.browser_handoff_enabled = True
+        self.vault.config.browser_handoff_flow_id = "handoff-flow"
+        origin = self.shared.PUBLIC_BASE_URL
+        token = "t" * 48
+        start = self.shared.BROWSER_CONTINUE_PATH
+        self.assertEqual(asyncio.run(self.request(
+            "POST", start, json_body={"token": token}, extra_headers={"Origin": "https://other.example"},
+        )).status_code, 403)
+        self.assertEqual(asyncio.run(self.request(
+            "GET", start, extra_headers={"Sec-Fetch-Site": "cross-site"},
+        )).status_code, 403)
+        response = asyncio.run(self.request(
+            "POST", start, json_body={"token": token}, extra_headers={"Origin": origin},
+        ))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        cookie = response.headers["set-cookie"]
+        for attribute in ("HttpOnly", "Secure", "SameSite=lax", "Max-Age=300"):
+            self.assertIn(attribute, cookie)
+        params = {
+            "application_scopes": "nexus:read offline_access",
+            "oidc_error_redirect_uri": "https://chatgpt.com/connector/oauth/callback",
+            "oidc_resource": self.shared.RESOURCE_AUDIENCE,
+            "third_party_app_id": self.vault.config.browser_handoff_app_id,
+            "third_party_app_state_id": "s-" + "a" * 48,
+        }
+
+        def consent(values, extra="", with_cookie=True):
+            return asyncio.run(self.request(
+                "GET", self.shared.BROWSER_CONSENT_PATH + "?" + urlencode(values) + extra,
+                extra_headers={"Cookie": cookie.split(";", 1)[0]} if with_cookie else {},
+            ))
+
+        for change in ({"application_scopes": "nexus:read nexus:link"},
+                       {"third_party_app_id": "TPA" + "b" * 24},
+                       {"oidc_error_redirect_uri": "https://chatgpt.com.attacker.example/callback"}):
+            self.assertEqual(consent({**params, **change}).status_code, 400)
+        self.assertEqual(consent(params, "&third_party_app_id=duplicate").status_code, 400)
+        self.assertNotIn("t", parse_qs(urlsplit(consent(params, with_cookie=False).headers["location"]).query))
+        forwarded = consent(params, "&t=fake&flow=untrusted")
+        self.assertEqual(forwarded.status_code, 303)
+        target = urlsplit(forwarded.headers["location"])
+        self.assertEqual(target.netloc, "api.descope.com")
+        self.assertEqual(parse_qs(target.query)["flow"], ["handoff-flow"])
+        self.assertEqual(parse_qs(target.query)["t"], [token])
+        self.assertIn("Max-Age=0", forwarded.headers["set-cookie"])
 
     def link_token(
         self,
@@ -263,6 +343,65 @@ class SharedServerTest(unittest.TestCase):
                 self.assertEqual(response.status_code, 403)
         self.assertEqual(self.vault.tokens, {})
 
+    def test_browser_handoff_requires_linked_matching_self_service_identity(self):
+        self.vault.config.self_service_enabled = True
+        self.vault.config.browser_handoff_enabled = True
+        self.vault.config.browser_handoff_flow_id = "handoff-flow"
+        subject = "U1234567890abcdef"
+        identity = self.shared._enrollment.identity_for_user_id(303)
+        link_token = self.link_token(subject=subject, nexus_identity=identity)
+        self.vault.tokens[subject] = "a" * 32
+        with patch.object(
+            self.shared,
+            "validate_nexus_token",
+            return_value={"userid": 303},
+        ) as validate:
+            response = asyncio.run(
+                self.request(
+                    "POST", self.shared.HANDOFF_PATH, link_token
+                )
+            )
+        self.assertEqual(response.json(), {"token": "h" * 48})
+        validate.assert_called_once_with("a" * 32, expected_user_id=None)
+        self.assertEqual(
+            self.vault.handoff_login_ids,
+            [self.shared._enrollment.login_id(303)],
+        )
+
+        wrong_identity = self.link_token(
+            subject=subject, nexus_identity="x" * 43
+        )
+        with patch.object(
+            self.shared,
+            "validate_nexus_token",
+            return_value={"userid": 303},
+        ):
+            denied = asyncio.run(
+                self.request(
+                    "POST", self.shared.HANDOFF_PATH, wrong_identity
+                )
+            )
+        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(len(self.vault.handoff_login_ids), 1)
+
+        self.vault.tokens.clear()
+        unlinked = asyncio.run(
+            self.request("POST", self.shared.HANDOFF_PATH, link_token)
+        )
+        self.assertEqual(unlinked.status_code, 403)
+        self.assertEqual(len(self.vault.handoff_login_ids), 1)
+
+        read_token = self.token(
+            subject=subject,
+            scopes=[self.shared.READ_SCOPE],
+            client_id=SHARED_ENV["NEXUS_LINK_CLIENT_ID"],
+            nexus_identity=identity,
+        )
+        wrong_scope = asyncio.run(
+            self.request("POST", self.shared.HANDOFF_PATH, read_token)
+        )
+        self.assertIn(wrong_scope.status_code, (401, 403))
+
     def test_enrollment_requires_provider_attestation_and_binds_identity(self):
         disabled = asyncio.run(
             self.request(
@@ -310,6 +449,25 @@ class SharedServerTest(unittest.TestCase):
             )
         self.assertEqual(forged.status_code, 403)
         validate.assert_not_called()
+
+        self.vault.config.preview_setup_secret_sha256 = hashlib.sha256(
+            b"preview-code"
+        ).hexdigest()
+        for preview_code in (None, "wrong-code"):
+            with self.subTest(preview_code=preview_code), patch.object(
+                self.shared, "validate_nexus_enrollment"
+            ) as validate:
+                payload = {"challenge": challenge, "token": "a" * 32}
+                if preview_code is not None:
+                    payload["preview_setup_code"] = preview_code
+                denied = asyncio.run(
+                    self.request(
+                        "POST", self.shared.ENROLL_PROOF_PATH, json_body=payload
+                    )
+                )
+            self.assertEqual(denied.status_code, 403)
+            self.assertEqual(denied.json(), {"error": "preview_access_denied"})
+            validate.assert_not_called()
         with patch.object(
             self.shared,
             "validate_nexus_enrollment",
@@ -322,6 +480,7 @@ class SharedServerTest(unittest.TestCase):
                     json_body={
                         "challenge": challenge,
                         "token": "a" * 32,
+                        "preview_setup_code": "preview-code",
                     },
                 )
             )

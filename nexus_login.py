@@ -292,6 +292,16 @@ def _oauth_access_token(
         or config["client_id"].strip() != config["client_id"]
     ):
         raise LoginError("Hosted Nexus returned invalid OAuth configuration")
+    preview_restricted = config.get("preview_restricted", False)
+    if type(preview_restricted) is not bool:
+        raise LoginError("Hosted Nexus returned invalid OAuth configuration")
+    preview_setup_code = None
+    if preview_restricted:
+        preview_setup_code = os.environ.get("NEXUS_PREVIEW_SETUP_CODE", "")
+        if not preview_setup_code or len(preview_setup_code) > 256:
+            raise LoginError(
+                "Set NEXUS_PREVIEW_SETUP_CODE to use this private preview"
+            )
 
     discovery_request = Request(
         HOSTED_DISCOVERY_ENDPOINT,
@@ -432,7 +442,15 @@ def _oauth_access_token(
                 enrollment = _hosted_request(
                     "/enroll/proof",
                     method="POST",
-                    payload={"challenge": match.group(1), "token": nexus_token},
+                    payload={
+                        "challenge": match.group(1),
+                        "token": nexus_token,
+                        **(
+                            {"preview_setup_code": preview_setup_code}
+                            if preview_setup_code is not None
+                            else {}
+                        ),
+                    },
                 )
                 proof = enrollment.get("proof")
                 if not isinstance(proof, str) or not re.fullmatch(
@@ -522,6 +540,64 @@ def _confirm_link() -> None:
         raise LoginError("Nexus account link cancelled")
 
 
+def _browser_handoff_url(config: dict, token: object) -> str:
+    configured_url = config.get("browser_handoff_url")
+    if (
+        configured_url != HOSTED_BASE_URL + "/browser/continue"
+        or not isinstance(token, str)
+        or not re.fullmatch(r"[A-Za-z0-9._~-]{32,512}", token)
+    ):
+        raise LoginError("Hosted Nexus returned an invalid browser handoff")
+    return configured_url + "#" + urlencode({"t": token})
+
+
+def _macos_sensitive_browser_opener():  # noqa: ANN201
+    if sys.platform != "darwin":
+        raise LoginError("Regular-browser handoff currently requires macOS")
+    try:
+        import ctypes
+
+        core_foundation = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+        )
+        launch_services = ctypes.CDLL(
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/"
+            "LaunchServices.framework/LaunchServices"
+        )
+        core_foundation.CFURLCreateWithBytes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_long,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        core_foundation.CFURLCreateWithBytes.restype = ctypes.c_void_p
+        core_foundation.CFRelease.argtypes = [ctypes.c_void_p]
+        launch_services.LSOpenCFURLRef.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        launch_services.LSOpenCFURLRef.restype = ctypes.c_int32
+    except (AttributeError, OSError):
+        raise LoginError("Secure regular-browser handoff is unavailable") from None
+
+    def open_url(url: str) -> None:
+        encoded = url.encode("utf-8")
+        if len(encoded) > 8192:
+            raise LoginError("Hosted Nexus returned an invalid browser handoff")
+        buffer = (ctypes.c_uint8 * len(encoded)).from_buffer_copy(encoded)
+        url_ref = core_foundation.CFURLCreateWithBytes(
+            None, buffer, len(encoded), 0x08000100, None
+        )
+        if not url_ref:
+            raise LoginError("Secure regular-browser handoff is unavailable")
+        try:
+            status = launch_services.LSOpenCFURLRef(url_ref, None)
+        finally:
+            core_foundation.CFRelease(url_ref)
+        if status != 0:
+            raise LoginError("Secure regular-browser handoff is unavailable")
+
+    return open_url
+
+
 def link() -> None:
     config = _hosted_request("/link/config")
     if config.get("self_service") is True:
@@ -552,6 +628,10 @@ def _self_service_link(config: dict) -> None:
         from playwright.sync_api import Error, sync_playwright
     except ImportError:
         raise LoginError("Hosted setup requires the browser dependencies") from None
+    open_sensitive_url = None
+    if config.get("browser_handoff_url") is not None:
+        _browser_handoff_url(config, "x" * 32)
+        open_sensitive_url = _macos_sensitive_browser_opener()
     _confirm_link()
     with sync_playwright() as playwright:
         browser = _launch_browser(playwright)
@@ -569,12 +649,29 @@ def _self_service_link(config: dict) -> None:
             )
             if result.get("linked") is not True:
                 raise LoginError("Hosted Nexus did not confirm the account link")
-            print("Nexus is linked. Finish ChatGPT and Claude in the open browser.", file=sys.stderr)
-            for url in ("https://chatgpt.com/plugins", "https://claude.ai/"):
-                try:
-                    context.new_page().goto(url)
-                except Error:
-                    print(f"Open {url} to finish connector approval.", file=sys.stderr)
+            if open_sensitive_url is not None:
+                handoff = _hosted_request(
+                    "/link/handoff", method="POST", access_token=access_token
+                )
+                ordinary_browser_url = _browser_handoff_url(
+                    config, handoff.get("token")
+                )
+                open_sensitive_url(ordinary_browser_url)
+                print(
+                    "Nexus is linked. Finish connector approval in your regular browser.",
+                    file=sys.stderr,
+                )
+                return
+            else:
+                print(
+                    "Nexus is linked. Finish ChatGPT and Claude in the open browser.",
+                    file=sys.stderr,
+                )
+                for url in ("https://chatgpt.com/plugins", "https://claude.ai/"):
+                    try:
+                        context.new_page().goto(url)
+                    except Error:
+                        print(f"Open {url} to finish connector approval.", file=sys.stderr)
             if sys.stdin.isatty():
                 input("Press Enter after both connector approvals are finished: ")
         except Error:

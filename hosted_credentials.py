@@ -24,6 +24,7 @@ REQUEST_TIMEOUT_SECONDS = 15
 MAX_RESPONSE_BYTES = 1_000_000
 ENROLLMENT_ASSERTION_TTL_SECONDS = 300
 ENROLLMENT_CLOCK_SKEW_SECONDS = 30
+BROWSER_HANDOFF_TTL_SECONDS = 300
 
 
 class VaultError(RuntimeError):
@@ -51,7 +52,20 @@ class HostedCredentialConfig:
     connector_key: str = ""
     identity_overrides: dict[int, str] | None = None
     identity_key: str = ""
+    preview_setup_secret_sha256: str = ""
+    preview_owner_subject_sha256: str = ""
+    browser_handoff_key: str = ""
+    browser_handoff_flow_id: str = ""
+    browser_handoff_app_id: str = ""
+    browser_handoff_plugin_url: str = "https://chatgpt.com/plugins"
     base_url: str = "https://api.descope.com"
+
+    @property
+    def browser_handoff_enabled(self) -> bool:
+        return bool(
+            self.browser_handoff_key and self.browser_handoff_flow_id
+            and self.browser_handoff_app_id and self.preview_setup_secret_sha256
+        )
 
     @classmethod
     def from_environment(cls) -> "HostedCredentialConfig":
@@ -92,6 +106,22 @@ class HostedCredentialConfig:
         setup_flow_id = os.environ.get("NEXUS_SETUP_FLOW_ID", "").strip()
         connector_key = os.environ.get("NEXUS_DESCOPE_CONNECTOR_KEY", "").strip()
         identity_key = os.environ.get("NEXUS_IDENTITY_KEY", "").strip()
+        preview_setup_secret_sha256 = os.environ.get(
+            "NEXUS_PREVIEW_SETUP_SECRET_SHA256", ""
+        ).strip()
+        preview_owner_subject_sha256 = os.environ.get(
+            "NEXUS_STAGE_OWNER_SUBJECT_SHA256", ""
+        ).strip()
+        browser_handoff_key = os.environ.get(
+            "NEXUS_DESCOPE_HANDOFF_KEY", ""
+        ).strip()
+        browser_handoff_flow_id = os.environ.get(
+            "NEXUS_BROWSER_HANDOFF_FLOW_ID", ""
+        ).strip()
+        browser_handoff_app_id = os.environ.get("NEXUS_BROWSER_HANDOFF_APP_ID", "").strip()
+        browser_handoff_plugin_url = os.environ.get(
+            "NEXUS_BROWSER_HANDOFF_PLUGIN_URL", "https://chatgpt.com/plugins"
+        ).strip()
         try:
             raw_overrides = json.loads(
                 os.environ.get("NEXUS_IDENTITY_OVERRIDES", "{}")
@@ -118,6 +148,34 @@ class HostedCredentialConfig:
             or len(identity_key) < 32
         ):
             raise RuntimeError("Self-service enrollment configuration is incomplete")
+        if preview_setup_secret_sha256 and not re.fullmatch(
+            r"[0-9a-f]{64}", preview_setup_secret_sha256
+        ):
+            raise RuntimeError(
+                "NEXUS_PREVIEW_SETUP_SECRET_SHA256 must be 64 lowercase hex characters"
+            )
+        if preview_owner_subject_sha256 and (
+            not preview_setup_secret_sha256
+            or not re.fullmatch(r"[0-9a-f]{64}", preview_owner_subject_sha256)
+        ):
+            raise RuntimeError("The preview owner digest requires a restricted preview")
+        if (
+            (browser_handoff_key or browser_handoff_flow_id or browser_handoff_app_id)
+            and (
+                not self_service_enabled
+                or not preview_setup_secret_sha256
+                or len(browser_handoff_key) < 32
+                or not re.fullmatch(
+                    r"[A-Za-z0-9_-]{8,128}", browser_handoff_flow_id
+                )
+                or not re.fullmatch(r"TPA[A-Za-z0-9_-]{16,128}", browser_handoff_app_id)
+                or not re.fullmatch(
+                    r"https://chatgpt\.com/plugins(?:/plugin_[A-Za-z0-9_-]+)?",
+                    browser_handoff_plugin_url,
+                )
+            )
+        ):
+            raise RuntimeError("Browser handoff configuration is incomplete")
         return cls(
             project_id=values["NEXUS_DESCOPE_PROJECT_ID"],
             management_key=values["NEXUS_DESCOPE_OUTBOUND_KEY"],
@@ -129,6 +187,12 @@ class HostedCredentialConfig:
             connector_key=connector_key,
             identity_overrides=identity_overrides,
             identity_key=identity_key,
+            preview_setup_secret_sha256=preview_setup_secret_sha256,
+            preview_owner_subject_sha256=preview_owner_subject_sha256,
+            browser_handoff_key=browser_handoff_key,
+            browser_handoff_flow_id=browser_handoff_flow_id,
+            browser_handoff_app_id=browser_handoff_app_id,
+            browser_handoff_plugin_url=browser_handoff_plugin_url,
         )
 
 
@@ -141,6 +205,11 @@ class DescopeCredentialVault:
         return self.config.allowed_links.get(subject)
 
     def subject_allowed(self, subject: str) -> bool:
+        owner = self.config.preview_owner_subject_sha256
+        if owner:
+            return bool(re.fullmatch(r"U[A-Za-z0-9]{16,64}", subject)) and secrets_compare(
+                hashlib.sha256(subject.encode()).hexdigest(), owner
+            )
         return subject in self.config.allowed_links or (
             self.config.self_service_enabled
             and re.fullmatch(r"U[A-Za-z0-9]{16,64}", subject) is not None
@@ -198,6 +267,30 @@ class DescopeCredentialVault:
             raise VaultError("Credential service returned an invalid credential")
         return value
 
+    def browser_handoff_token(self, login_id: str) -> str:
+        if (
+            not self.config.browser_handoff_enabled
+            or not isinstance(login_id, str)
+            or not login_id
+            or len(login_id) > 255
+        ):
+            raise VaultError("Browser handoff is unavailable")
+        payload = self._request(
+            "/v1/mgmt/user/signin/embeddedlink",
+            {
+                "loginId": login_id,
+                "customClaims": {},
+                "timeout": BROWSER_HANDOFF_TTL_SECONDS,
+            },
+            management_key=self.config.browser_handoff_key,
+        )
+        token = payload.get("token") if isinstance(payload, dict) else None
+        if not isinstance(token, str) or not re.fullmatch(
+            r"[A-Za-z0-9._~-]{32,4096}", token
+        ):
+            raise VaultError("Credential service returned an invalid handoff")
+        return token
+
     def _require_invited_subject(self, subject: str) -> None:
         if not self.subject_allowed(subject):
             raise VaultError("Credential access is unavailable for this account")
@@ -209,6 +302,7 @@ class DescopeCredentialVault:
         *,
         method: str = "POST",
         missing_is_unlinked: bool = False,
+        management_key: str | None = None,
     ) -> dict[str, Any]:
         body = None if payload is None else json.dumps(payload).encode()
         request = Request(
@@ -217,7 +311,8 @@ class DescopeCredentialVault:
             method=method,
             headers={
                 "Authorization": (
-                    f"Bearer {self.config.project_id}:{self.config.management_key}"
+                    f"Bearer {self.config.project_id}:"
+                    f"{management_key or self.config.management_key}"
                 ),
                 "Accept": "application/json",
                 "Cache-Control": "no-store",

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import secrets
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlencode
 
 from anyio import to_thread
 from fastmcp.server.auth.providers.descope import DescopeProvider
@@ -15,10 +17,11 @@ from fastmcp.server.dependencies import get_access_token
 from fastmcp.server.middleware import Middleware, MiddlewareContext
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from hosted_credentials import (
+    BROWSER_HANDOFF_TTL_SECONDS,
     CredentialNotLinked,
     DescopeEnrollment,
     DescopeCredentialVault,
@@ -35,6 +38,10 @@ from server import NexusError, _request_credentials, _shared_mode, mcp
 PUBLIC_BASE_URL = "https://union-nexus-mcp.vercel.app"
 MCP_PATH = "/mcp"
 LINK_PATH = "/link"
+HANDOFF_PATH = LINK_PATH + "/handoff"
+BROWSER_CONTINUE_PATH = "/browser/continue"
+BROWSER_CONSENT_PATH = "/browser/consent"
+BROWSER_HANDOFF_COOKIE = "__Host-nexus-continue"
 ENROLL_PATH = "/enroll"
 ENROLL_CHALLENGE_PATH = ENROLL_PATH + "/challenge"
 ENROLL_PROOF_PATH = ENROLL_PATH + "/proof"
@@ -43,6 +50,7 @@ RESOURCE_AUDIENCE = f"{PUBLIC_BASE_URL}{MCP_PATH}"
 READ_SCOPE = "nexus:read"
 LINK_SCOPE = "nexus:link"
 DESCOPE_PROJECT_ID = "P3Jl0aRvt7UXBxEaLnG2xqKvOJcm"
+DESCOPE_HANDOFF_HOST = "https://api.descope.com"
 DESCOPE_CONFIG_URL = (
     "https://api.descope.com/v1/apps/agentic/"
     f"{DESCOPE_PROJECT_ID}/"
@@ -104,18 +112,21 @@ def _no_store(payload: dict[str, Any], status_code: int = 200) -> JSONResponse:
 async def _link_config(request: Request) -> JSONResponse:
     vault = _require_vault()
     oauth_base = DESCOPE_ISSUER.replace("/v1/apps/", "/oauth2/v1/apps/")
-    return _no_store(
-        {
-            "issuer": DESCOPE_ISSUER,
-            "authorization_endpoint": oauth_base + "/authorize",
-            "token_endpoint": oauth_base + "/token",
-            "client_id": vault.config.link_client_id,
-            "resource": RESOURCE_AUDIENCE,
-            "scope": LINK_SCOPE,
-            "redirect_uri": "http://127.0.0.1/callback",
-            "self_service": vault.config.self_service_enabled,
-        }
-    )
+    config = {
+        "issuer": DESCOPE_ISSUER,
+        "authorization_endpoint": oauth_base + "/authorize",
+        "token_endpoint": oauth_base + "/token",
+        "client_id": vault.config.link_client_id,
+        "resource": RESOURCE_AUDIENCE,
+        "scope": LINK_SCOPE,
+        "redirect_uri": "http://127.0.0.1/callback",
+        "self_service": vault.config.self_service_enabled,
+    }
+    if vault.config.preview_setup_secret_sha256:
+        config["preview_restricted"] = True
+    if vault.config.browser_handoff_enabled:
+        config["browser_handoff_url"] = PUBLIC_BASE_URL + BROWSER_CONTINUE_PATH
+    return _no_store(config)
 
 
 async def _link(request: Request) -> JSONResponse:
@@ -185,6 +196,133 @@ async def _link(request: Request) -> JSONResponse:
     return _no_store({"linked": True})
 
 
+async def _browser_handoff(request: Request) -> JSONResponse:
+    vault = _require_vault()
+    enrollment = _enrollment
+    identity = _current_identity(request, LINK_SCOPE)
+    if identity is None:
+        return _no_store({"error": "unauthorized"}, 401)
+    subject, access_token = identity
+    claimed_identity = access_token.claims.get("nexus_identity")
+    if (
+        not vault.config.browser_handoff_enabled
+        or enrollment is None
+        or access_token.claims.get("azp") != vault.config.link_client_id
+        or not isinstance(claimed_identity, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{43}", claimed_identity)
+        or not vault.subject_allowed(subject)
+    ):
+        return _no_store({"error": "unauthorized"}, 401)
+    try:
+        nexus_token = await to_thread.run_sync(vault.fetch, subject)
+        info = await to_thread.run_sync(
+            lambda: validate_nexus_token(nexus_token, expected_user_id=None)
+        )
+        moodle_user_id = info["userid"]
+        expected_identity = enrollment.identity_for_user_id(moodle_user_id)
+        if not secrets.compare_digest(claimed_identity, expected_identity):
+            return _no_store({"error": "nexus_identity_mismatch"}, 403)
+        token = await to_thread.run_sync(
+            vault.browser_handoff_token, enrollment.login_id(moodle_user_id)
+        )
+    except CredentialNotLinked:
+        return _no_store({"error": "enrollment_required"}, 403)
+    except NexusCredentialError:
+        return _no_store({"error": "nexus_identity_mismatch"}, 403)
+    except (KeyError, TypeError, VaultError):
+        return _no_store({"error": "credential_service_unavailable"}, 503)
+    return _no_store({"token": token})
+
+
+def _browser_handoff_token(value: object) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9._~-]{32,512}", value))
+
+
+async def _browser_continue(request: Request) -> Response:
+    config = _require_vault().config
+    if not config.browser_handoff_enabled:
+        return _no_store({"error": "not_found"}, 404)
+    if request.method == "POST":
+        if request.headers.get("origin") != PUBLIC_BASE_URL:
+            return _no_store({"error": "forbidden"}, 403)
+        parsed = await _read_json_body(request, MAX_LINK_BODY_BYTES)
+        token = parsed[1].get("token") if parsed else None
+        if not _browser_handoff_token(token):
+            return _no_store({"error": "invalid_request"}, 400)
+        response = _no_store({"ready": True})
+        response.set_cookie(
+            BROWSER_HANDOFF_COOKIE, token, max_age=BROWSER_HANDOFF_TTL_SECONDS,
+            secure=True, httponly=True, samesite="lax",
+        )
+        return response
+
+    if request.headers.get("sec-fetch-site") not in (None, "none", "same-origin"):
+        return _no_store({"error": "forbidden"}, 403)
+    nonce = secrets.token_urlsafe(24)
+    destination = json.dumps(config.browser_handoff_plugin_url)
+    return HTMLResponse(
+        f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<title>Connect Union Nexus</title><main><h1>Connect Union Nexus</h1>
+<p id="status" role="status">Preparing your ChatGPT connection…</p></main>
+<script nonce="{nonce}">
+const token = new URLSearchParams(location.hash.slice(1)).get('t');
+history.replaceState(null, '', location.pathname);
+(async () => {{
+  try {{
+    if (!token) throw Error();
+    const response = await fetch(location.pathname, {{method: 'POST',
+      headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{token}})}});
+    if (!response.ok) throw Error();
+    location.replace({destination});
+  }} catch {{ document.getElementById('status').textContent =
+    'Nexus setup could not continue. Return to the launcher to retry.'; }}
+}})();
+</script></html>""",
+        headers={
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": (
+                f"default-src 'none'; script-src 'nonce-{nonce}'; connect-src 'self'; "
+                "base-uri 'none'; frame-ancestors 'none'"
+            ),
+        },
+    )
+
+
+async def _browser_consent(request: Request) -> Response:
+    config = _require_vault().config
+    if not config.browser_handoff_enabled:
+        return _no_store({"error": "not_found"}, 404)
+    keys = {
+        "application_scopes", "oidc_error_redirect_uri", "oidc_resource",
+        "third_party_app_id", "third_party_app_state_id",
+    }
+    query = request.query_params
+    callback = query.get("oidc_error_redirect_uri", "")
+    scopes = set(query.get("application_scopes", "").split())
+    if (
+        len(request.url.query) > 4096
+        or any(len(query.getlist(key)) != 1 for key in keys)
+        or query.get("third_party_app_id") != config.browser_handoff_app_id
+        or query.get("oidc_resource") != RESOURCE_AUDIENCE
+        or READ_SCOPE not in scopes or not scopes <= {READ_SCOPE, "offline_access"}
+        or not re.fullmatch(r"s-[A-Za-z0-9_-]{24,128}", query.get("third_party_app_state_id", ""))
+        or not re.fullmatch(r"https://chatgpt\.com/connector/oauth/[A-Za-z0-9_-]{4,128}", callback)
+    ):
+        return _no_store({"error": "invalid_oauth_request"}, 400)
+    params = {key: query[key] for key in sorted(keys)}
+    params["flow"] = config.browser_handoff_flow_id
+    token = request.cookies.get(BROWSER_HANDOFF_COOKIE)
+    if _browser_handoff_token(token):
+        params["t"] = token
+    target = f"{DESCOPE_HANDOFF_HOST}/login/{config.project_id}?{urlencode(params)}"
+    response = RedirectResponse(target, status_code=303, headers={
+        "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+    })
+    response.delete_cookie(BROWSER_HANDOFF_COOKIE, secure=True, httponly=True, samesite="lax")
+    return response
+
+
 async def _read_json_body(
     request: Request, maximum: int
 ) -> tuple[bytes, dict[str, Any]] | None:
@@ -243,6 +381,16 @@ async def _enroll_proof(request: Request) -> JSONResponse:
         or not re.fullmatch(r"[A-Za-z0-9]{16,128}", nexus_token)
     ):
         return _no_store({"error": "invalid_request"}, 400)
+    preview_secret = enrollment.config.preview_setup_secret_sha256
+    if preview_secret:
+        preview_code = payload.get("preview_setup_code")
+        supplied_digest = (
+            hashlib.sha256(preview_code.encode()).hexdigest()
+            if isinstance(preview_code, str)
+            else ""
+        )
+        if not secrets.compare_digest(supplied_digest, preview_secret):
+            return _no_store({"error": "preview_access_denied"}, 403)
     try:
         enrollment.validate_challenge(challenge)
     except VaultError:
@@ -351,6 +499,9 @@ def build_shared_app(
         [
             Route(LINK_PATH + "/config", _link_config, methods=["GET"]),
             Route(LINK_PATH, _link, methods=["GET", "PUT", "DELETE"]),
+            Route(HANDOFF_PATH, _browser_handoff, methods=["POST"]),
+            Route(BROWSER_CONTINUE_PATH, _browser_continue, methods=["GET", "POST"]),
+            Route(BROWSER_CONSENT_PATH, _browser_consent, methods=["GET"]),
             Route(ENROLL_CHALLENGE_PATH, _enroll_challenge, methods=["POST"]),
             Route(ENROLL_PROOF_PATH, _enroll_proof, methods=["POST"]),
             Route(ENROLL_VERIFY_PATH, _enroll_verify, methods=["POST"]),

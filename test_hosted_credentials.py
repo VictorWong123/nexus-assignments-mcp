@@ -56,6 +56,22 @@ def config(**changes):
 
 
 class HostedCredentialTest(unittest.TestCase):
+    def test_private_preview_owner_blocks_other_subjects_before_vault_access(self):
+        owner = "U" + "a" * 24
+        opener = Opener([])
+        vault = DescopeCredentialVault(
+            config(
+                self_service_enabled=True,
+                preview_owner_subject_sha256=hashlib.sha256(owner.encode()).hexdigest(),
+            ),
+            opener,
+        )
+        self.assertTrue(vault.subject_allowed(owner))
+        for subject in ("U" + "b" * 24, "friend"):
+            with self.assertRaises(VaultError):
+                vault.fetch(subject)
+        self.assertEqual(opener.requests, [])
+
     def test_environment_requires_unique_explicit_invites(self):
         base = {
             "NEXUS_DESCOPE_PROJECT_ID": "project",
@@ -98,17 +114,73 @@ class HostedCredentialTest(unittest.TestCase):
             loaded = HostedCredentialConfig.from_environment()
         self.assertTrue(loaded.self_service_enabled)
         self.assertEqual(loaded.setup_flow_id, "setup-flow")
+        self.assertEqual(loaded.preview_setup_secret_sha256, "")
+        self.assertFalse(loaded.browser_handoff_enabled)
+
+        handoff = {
+            **base,
+            "NEXUS_DESCOPE_HANDOFF_KEY": "h" * 32,
+            "NEXUS_BROWSER_HANDOFF_FLOW_ID": "handoff-flow",
+            "NEXUS_BROWSER_HANDOFF_APP_ID": "TPA" + "a" * 24,
+            "NEXUS_PREVIEW_SETUP_SECRET_SHA256": "a" * 64,
+        }
+        with patch.dict(os.environ, handoff, clear=True):
+            loaded = HostedCredentialConfig.from_environment()
+        self.assertTrue(loaded.browser_handoff_enabled)
+
+        digest = hashlib.sha256(b"preview-code").hexdigest()
+        with patch.dict(
+            os.environ,
+            {**base, "NEXUS_PREVIEW_SETUP_SECRET_SHA256": digest},
+            clear=True,
+        ):
+            loaded = HostedCredentialConfig.from_environment()
+        self.assertEqual(loaded.preview_setup_secret_sha256, digest)
 
         for changes in (
             {"NEXUS_IDENTITY_KEY": "short"},
             {"NEXUS_DESCOPE_CONNECTOR_KEY": "short"},
             {"NEXUS_SETUP_FLOW_ID": "bad flow"},
+            {"NEXUS_PREVIEW_SETUP_SECRET_SHA256": "A" * 64},
+            {"NEXUS_PREVIEW_SETUP_SECRET_SHA256": "not-a-digest"},
+            {"NEXUS_DESCOPE_HANDOFF_KEY": "h" * 32},
+            {"NEXUS_BROWSER_HANDOFF_FLOW_ID": "handoff-flow"},
+            {
+                "NEXUS_DESCOPE_HANDOFF_KEY": "short",
+                "NEXUS_BROWSER_HANDOFF_FLOW_ID": "handoff-flow",
+            },
         ):
             with self.subTest(changes=changes), patch.dict(
                 os.environ, {**base, **changes}, clear=True
             ):
                 with self.assertRaises(RuntimeError):
                     HostedCredentialConfig.from_environment()
+
+    def test_browser_handoff_uses_dedicated_key_and_short_lived_token(self):
+        opener = Opener([json.dumps({"token": "x" * 48}).encode()])
+        vault = DescopeCredentialVault(
+            config(
+                browser_handoff_key="handoff-key-that-is-at-least-32-bytes",
+                browser_handoff_flow_id="handoff-flow",
+                browser_handoff_app_id="TPA" + "a" * 24,
+                preview_setup_secret_sha256="a" * 64,
+            ),
+            opener,
+        )
+        self.assertEqual(vault.browser_handoff_token("nexus:opaque"), "x" * 48)
+        request, _ = opener.requests[0]
+        self.assertTrue(
+            request.full_url.endswith("/v1/mgmt/user/signin/embeddedlink")
+        )
+        self.assertEqual(
+            request.headers["Authorization"],
+            "Bearer project:handoff-key-that-is-at-least-32-bytes",
+        )
+        self.assertEqual(request.headers["User-agent"], APP_USER_AGENT)
+        self.assertEqual(
+            json.loads(request.data),
+            {"loginId": "nexus:opaque", "customClaims": {}, "timeout": 300},
+        )
 
     def test_enrollment_assertions_bind_provider_context_and_opaque_identity(self):
         enrollment = DescopeEnrollment(
