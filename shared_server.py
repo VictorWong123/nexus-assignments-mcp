@@ -22,6 +22,7 @@ from starlette.routing import Route
 
 from hosted_credentials import (
     BROWSER_HANDOFF_TTL_SECONDS,
+    READ_BINDING_CLAIM,
     CredentialNotLinked,
     DescopeEnrollment,
     DescopeCredentialVault,
@@ -59,6 +60,8 @@ DESCOPE_CONFIG_URL = (
 DESCOPE_ISSUER = DESCOPE_CONFIG_URL.removesuffix(
     "/.well-known/openid-configuration"
 )
+SETUP_ISSUER = DESCOPE_ISSUER
+SETUP_AUDIENCE = RESOURCE_AUDIENCE
 DESCOPE_JWKS_URL = (
     f"https://api.descope.com/{DESCOPE_PROJECT_ID}/.well-known/jwks.json"
 )
@@ -66,6 +69,7 @@ MAX_LINK_BODY_BYTES = 1024
 MAX_ENROLL_BODY_BYTES = 8192
 _vault: DescopeCredentialVault | None = None
 _enrollment: DescopeEnrollment | None = None
+_setup_token_verifier: JWTVerifier | None = None
 
 
 def _validate_shared_environment() -> None:
@@ -77,23 +81,30 @@ def _validate_shared_environment() -> None:
         raise RuntimeError("Shared HTTP entry point refuses owner credentials")
 
 
-def _build_token_verifier(public_key: str | bytes | None = None) -> JWTVerifier:
+def _build_token_verifier(
+    public_key: str | bytes | None = None, *,
+    issuer: str = DESCOPE_ISSUER, audience: str = RESOURCE_AUDIENCE,
+) -> JWTVerifier:
     key = {"public_key": public_key} if public_key else {"jwks_uri": DESCOPE_JWKS_URL}
     return JWTVerifier(
         **key,
-        issuer=DESCOPE_ISSUER,
-        audience=RESOURCE_AUDIENCE,
+        issuer=issuer,
+        audience=audience,
         algorithm="RS256",
     )
 
 
-def _current_identity(request: Request, required_scope: str) -> tuple[str, Any] | None:
-    user = request.scope.get("user")
-    auth = request.scope.get("auth")
-    if not isinstance(user, AuthenticatedUser) or auth is None:
-        return None
-    token = user.access_token
-    if required_scope not in auth.scopes:
+async def _current_link_identity(request: Request) -> tuple[str, Any] | None:
+    if _setup_token_verifier is not None:
+        header = request.headers.get("authorization", "")
+        scheme, _, credential = header.partition(" ")
+        if scheme.lower() != "bearer" or not credential:
+            return None
+        token = await _setup_token_verifier.verify_token(credential)
+    else:
+        user = request.scope.get("user")
+        token = user.access_token if isinstance(user, AuthenticatedUser) else None
+    if token is None or LINK_SCOPE not in token.scopes:
         return None
     subject = token.claims.get("sub")
     if not isinstance(subject, str) or not subject:
@@ -111,13 +122,13 @@ def _no_store(payload: dict[str, Any], status_code: int = 200) -> JSONResponse:
 
 async def _link_config(request: Request) -> JSONResponse:
     vault = _require_vault()
-    oauth_base = DESCOPE_ISSUER.replace("/v1/apps/", "/oauth2/v1/apps/")
+    oauth_base = SETUP_ISSUER.replace("/v1/apps/", "/oauth2/v1/apps/")
     config = {
-        "issuer": DESCOPE_ISSUER,
+        "issuer": SETUP_ISSUER,
         "authorization_endpoint": oauth_base + "/authorize",
         "token_endpoint": oauth_base + "/token",
         "client_id": vault.config.link_client_id,
-        "resource": RESOURCE_AUDIENCE,
+        "resource": SETUP_AUDIENCE,
         "scope": LINK_SCOPE,
         "redirect_uri": "http://127.0.0.1/callback",
         "self_service": vault.config.self_service_enabled,
@@ -131,7 +142,7 @@ async def _link_config(request: Request) -> JSONResponse:
 
 async def _link(request: Request) -> JSONResponse:
     vault = _require_vault()
-    identity = _current_identity(request, LINK_SCOPE)
+    identity = await _current_link_identity(request)
     if identity is None:
         return _no_store({"error": "unauthorized"}, 401)
     subject, access_token = identity
@@ -199,7 +210,7 @@ async def _link(request: Request) -> JSONResponse:
 async def _browser_handoff(request: Request) -> JSONResponse:
     vault = _require_vault()
     enrollment = _enrollment
-    identity = _current_identity(request, LINK_SCOPE)
+    identity = await _current_link_identity(request)
     if identity is None:
         return _no_store({"error": "unauthorized"}, 401)
     subject, access_token = identity
@@ -222,8 +233,13 @@ async def _browser_handoff(request: Request) -> JSONResponse:
         expected_identity = enrollment.identity_for_user_id(moodle_user_id)
         if not secrets.compare_digest(claimed_identity, expected_identity):
             return _no_store({"error": "nexus_identity_mismatch"}, 403)
+        read_binding = (
+            enrollment.read_binding(subject) if vault.config.chatgpt_self_service else None
+        )
         token = await to_thread.run_sync(
-            vault.browser_handoff_token, enrollment.login_id(moodle_user_id)
+            lambda: vault.browser_handoff_token(
+                enrollment.login_id(moodle_user_id), read_binding=read_binding
+            )
         )
     except CredentialNotLinked:
         return _no_store({"error": "enrollment_required"}, 403)
@@ -299,11 +315,13 @@ async def _browser_consent(request: Request) -> Response:
     }
     query = request.query_params
     callback = query.get("oidc_error_redirect_uri", "")
+    app_id = query.get("third_party_app_id", "")
     scopes = set(query.get("application_scopes", "").split())
     if (
         len(request.url.query) > 4096
         or any(len(query.getlist(key)) != 1 for key in keys)
-        or query.get("third_party_app_id") != config.browser_handoff_app_id
+        or not re.fullmatch(r"TPA[A-Za-z0-9_-]{16,128}", app_id)
+        or (not config.chatgpt_self_service and app_id != config.browser_handoff_app_id)
         or query.get("oidc_resource") != RESOURCE_AUDIENCE
         or READ_SCOPE not in scopes or not scopes <= {READ_SCOPE, "offline_access"}
         or not re.fullmatch(r"s-[A-Za-z0-9_-]{24,128}", query.get("third_party_app_state_id", ""))
@@ -313,6 +331,19 @@ async def _browser_consent(request: Request) -> Response:
     params = {key: query[key] for key in sorted(keys)}
     params["flow"] = config.browser_handoff_flow_id
     token = request.cookies.get(BROWSER_HANDOFF_COOKIE)
+    if config.chatgpt_self_service and not _browser_handoff_token(token):
+        return HTMLResponse(
+            "<!doctype html><html lang='en'><meta charset='utf-8'>"
+            "<title>Connect Union Nexus</title><main><h1>Connect Union Nexus</h1>"
+            "<p>Start Nexus setup in your terminal. After Union sign-in, "
+            "return to ChatGPT and select Connect for Union Nexus.</p></main>",
+            status_code=400,
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
     if _browser_handoff_token(token):
         params["t"] = token
     target = f"{DESCOPE_HANDOFF_HOST}/login/{config.project_id}?{urlencode(params)}"
@@ -458,6 +489,17 @@ class _NexusCredentialMiddleware(Middleware):
         vault = _require_vault()
         if not isinstance(subject, str) or not vault.subject_allowed(subject):
             raise NexusError("Nexus access is unavailable for this account")
+        if vault.config.chatgpt_self_service:
+            read_binding = access_token.claims.get(READ_BINDING_CLAIM)
+            if (
+                not isinstance(read_binding, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", read_binding)
+                or LINK_SCOPE in access_token.scopes
+                or not secrets.compare_digest(
+                    read_binding, _require_enrollment().read_binding(subject)
+                )
+            ):
+                raise NexusError("Nexus connector needs authorization. Run nexus-mcp link")
         try:
             nexus_token = await to_thread.run_sync(vault.fetch, subject)
         except CredentialNotLinked:
@@ -474,12 +516,21 @@ mcp.add_middleware(_NexusCredentialMiddleware())
 def build_shared_app(
     token_verifier: JWTVerifier | None = None,
     vault: DescopeCredentialVault | None = None,
+    *,
+    setup_token_verifier: JWTVerifier | None = None,
 ):
     """Build the protected HTTP app and per-user credential boundary."""
-    global _vault, _enrollment
+    global _vault, _enrollment, _setup_token_verifier
     _validate_shared_environment()
     _vault = vault or DescopeCredentialVault(HostedCredentialConfig.from_environment())
-    _enrollment = DescopeEnrollment(_vault.config)
+    _enrollment = DescopeEnrollment(_vault.config, SETUP_AUDIENCE)
+    _setup_token_verifier = setup_token_verifier
+    if _setup_token_verifier is None and (
+        SETUP_ISSUER != DESCOPE_ISSUER or SETUP_AUDIENCE != RESOURCE_AUDIENCE
+    ):
+        _setup_token_verifier = _build_token_verifier(
+            issuer=SETUP_ISSUER, audience=SETUP_AUDIENCE
+        )
     if _vault.config.project_id != DESCOPE_PROJECT_ID:
         raise RuntimeError("NEXUS_DESCOPE_PROJECT_ID does not match the OAuth issuer")
     provider = DescopeProvider(

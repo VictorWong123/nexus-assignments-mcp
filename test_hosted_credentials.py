@@ -11,6 +11,7 @@ from hosted_credentials import (
     DescopeCredentialVault,
     DescopeEnrollment,
     HostedCredentialConfig,
+    READ_BINDING_CLAIM,
     VaultError,
 )
 from nexus_auth import APP_USER_AGENT
@@ -127,6 +128,25 @@ class HostedCredentialTest(unittest.TestCase):
         with patch.dict(os.environ, handoff, clear=True):
             loaded = HostedCredentialConfig.from_environment()
         self.assertTrue(loaded.browser_handoff_enabled)
+        student = {
+            **base,
+            "NEXUS_ALLOWED_LINKS": "{}",
+            "NEXUS_CHATGPT_SELF_SERVICE": "1",
+            "NEXUS_DESCOPE_HANDOFF_KEY": "h" * 32,
+            "NEXUS_BROWSER_HANDOFF_FLOW_ID": "handoff-flow",
+        }
+        with patch.dict(os.environ, student, clear=True):
+            loaded = HostedCredentialConfig.from_environment()
+        self.assertTrue(loaded.browser_handoff_enabled)
+        self.assertEqual(loaded.allowed_links, {})
+        for gate, value in (
+            ("NEXUS_PREVIEW_SETUP_SECRET_SHA256", "a" * 64),
+            ("NEXUS_BROWSER_HANDOFF_APP_ID", "TPA" + "a" * 24),
+            ("NEXUS_DESCOPE_HANDOFF_KEY", ""),
+        ):
+            with patch.dict(os.environ, {**student, gate: value}, clear=True):
+                with self.assertRaises(RuntimeError):
+                    HostedCredentialConfig.from_environment()
 
         digest = hashlib.sha256(b"preview-code").hexdigest()
         with patch.dict(
@@ -181,6 +201,21 @@ class HostedCredentialTest(unittest.TestCase):
             json.loads(request.data),
             {"loginId": "nexus:opaque", "customClaims": {}, "timeout": 300},
         )
+        student_opener = Opener([json.dumps({"token": "x" * 48}).encode()])
+        student_vault = DescopeCredentialVault(
+            config(
+                chatgpt_self_service=True,
+                browser_handoff_key="handoff-key-that-is-at-least-32-bytes",
+                browser_handoff_flow_id="handoff-flow",
+            ),
+            student_opener,
+        )
+        with self.assertRaises(VaultError):
+            student_vault.browser_handoff_token("nexus:opaque")
+        binding = "a" * 64
+        student_vault.browser_handoff_token("nexus:opaque", read_binding=binding)
+        request, _ = student_opener.requests[0]
+        self.assertEqual(json.loads(request.data)["customClaims"], {READ_BINDING_CLAIM: binding})
 
     def test_enrollment_assertions_bind_provider_context_and_opaque_identity(self):
         enrollment = DescopeEnrollment(

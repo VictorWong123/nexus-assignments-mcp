@@ -25,6 +25,7 @@ MAX_RESPONSE_BYTES = 1_000_000
 ENROLLMENT_ASSERTION_TTL_SECONDS = 300
 ENROLLMENT_CLOCK_SKEW_SECONDS = 30
 BROWSER_HANDOFF_TTL_SECONDS = 300
+READ_BINDING_CLAIM = "nexus_read_binding"
 
 
 class VaultError(RuntimeError):
@@ -58,13 +59,17 @@ class HostedCredentialConfig:
     browser_handoff_flow_id: str = ""
     browser_handoff_app_id: str = ""
     browser_handoff_plugin_url: str = "https://chatgpt.com/plugins"
+    chatgpt_self_service: bool = False
     base_url: str = "https://api.descope.com"
 
     @property
     def browser_handoff_enabled(self) -> bool:
         return bool(
             self.browser_handoff_key and self.browser_handoff_flow_id
-            and self.browser_handoff_app_id and self.preview_setup_secret_sha256
+            and (
+                self.chatgpt_self_service
+                or (self.browser_handoff_app_id and self.preview_setup_secret_sha256)
+            )
         )
 
     @classmethod
@@ -82,13 +87,14 @@ class HostedCredentialConfig:
             raise RuntimeError(
                 "Hosted credential configuration is incomplete: " + ", ".join(missing)
             )
+        self_service_enabled = os.environ.get("NEXUS_SELF_SERVICE_ENABLED", "") == "1"
         try:
             raw_links = json.loads(values["NEXUS_ALLOWED_LINKS"])
         except json.JSONDecodeError:
             raise RuntimeError("NEXUS_ALLOWED_LINKS must be valid JSON") from None
         if (
             not isinstance(raw_links, dict)
-            or not raw_links
+            or (not raw_links and not self_service_enabled)
             or any(
                 not isinstance(subject, str)
                 or not subject.strip()
@@ -102,7 +108,6 @@ class HostedCredentialConfig:
             raise RuntimeError(
                 "NEXUS_ALLOWED_LINKS must map Descope subjects to unique positive Moodle user IDs"
             )
-        self_service_enabled = os.environ.get("NEXUS_SELF_SERVICE_ENABLED", "") == "1"
         setup_flow_id = os.environ.get("NEXUS_SETUP_FLOW_ID", "").strip()
         connector_key = os.environ.get("NEXUS_DESCOPE_CONNECTOR_KEY", "").strip()
         identity_key = os.environ.get("NEXUS_IDENTITY_KEY", "").strip()
@@ -122,6 +127,7 @@ class HostedCredentialConfig:
         browser_handoff_plugin_url = os.environ.get(
             "NEXUS_BROWSER_HANDOFF_PLUGIN_URL", "https://chatgpt.com/plugins"
         ).strip()
+        chatgpt_self_service = os.environ.get("NEXUS_CHATGPT_SELF_SERVICE") == "1"
         try:
             raw_overrides = json.loads(
                 os.environ.get("NEXUS_IDENTITY_OVERRIDES", "{}")
@@ -160,20 +166,29 @@ class HostedCredentialConfig:
         ):
             raise RuntimeError("The preview owner digest requires a restricted preview")
         if (
-            (browser_handoff_key or browser_handoff_flow_id or browser_handoff_app_id)
+            (browser_handoff_key or browser_handoff_flow_id or browser_handoff_app_id
+             or chatgpt_self_service)
             and (
                 not self_service_enabled
-                or not preview_setup_secret_sha256
                 or len(browser_handoff_key) < 32
                 or not re.fullmatch(
                     r"[A-Za-z0-9_-]{8,128}", browser_handoff_flow_id
                 )
-                or not re.fullmatch(r"TPA[A-Za-z0-9_-]{16,128}", browser_handoff_app_id)
                 or not re.fullmatch(
                     r"https://chatgpt\.com/plugins(?:/plugin_[A-Za-z0-9_-]+)?",
                     browser_handoff_plugin_url,
                 )
             )
+        ):
+            raise RuntimeError("Browser handoff configuration is incomplete")
+        if chatgpt_self_service:
+            if (preview_setup_secret_sha256 or preview_owner_subject_sha256
+                or browser_handoff_app_id
+                or browser_handoff_plugin_url != "https://chatgpt.com/plugins"):
+                raise RuntimeError("ChatGPT self-service cannot use private preview gates")
+        elif browser_handoff_key and (
+            not preview_setup_secret_sha256
+            or not re.fullmatch(r"TPA[A-Za-z0-9_-]{16,128}", browser_handoff_app_id)
         ):
             raise RuntimeError("Browser handoff configuration is incomplete")
         return cls(
@@ -193,6 +208,7 @@ class HostedCredentialConfig:
             browser_handoff_flow_id=browser_handoff_flow_id,
             browser_handoff_app_id=browser_handoff_app_id,
             browser_handoff_plugin_url=browser_handoff_plugin_url,
+            chatgpt_self_service=chatgpt_self_service,
         )
 
 
@@ -267,19 +283,22 @@ class DescopeCredentialVault:
             raise VaultError("Credential service returned an invalid credential")
         return value
 
-    def browser_handoff_token(self, login_id: str) -> str:
+    def browser_handoff_token(
+        self, login_id: str, *, read_binding: str | None = None
+    ) -> str:
         if (
             not self.config.browser_handoff_enabled
             or not isinstance(login_id, str)
             or not login_id
             or len(login_id) > 255
+            or (self.config.chatgpt_self_service and not read_binding)
         ):
             raise VaultError("Browser handoff is unavailable")
         payload = self._request(
             "/v1/mgmt/user/signin/embeddedlink",
             {
                 "loginId": login_id,
-                "customClaims": {},
+                "customClaims": {READ_BINDING_CLAIM: read_binding} if read_binding else {},
                 "timeout": BROWSER_HANDOFF_TTL_SECONDS,
             },
             management_key=self.config.browser_handoff_key,
@@ -348,8 +367,13 @@ class DescopeCredentialVault:
 class DescopeEnrollment:
     """Bind a Nexus identity to one provider-attested OAuth flow execution."""
 
-    def __init__(self, config: HostedCredentialConfig) -> None:
+    def __init__(
+        self,
+        config: HostedCredentialConfig,
+        setup_resource: str = "https://union-nexus-mcp.vercel.app/mcp",
+    ) -> None:
         self.config = config
+        self.setup_resource = setup_resource
 
     def identity_for_user_id(self, moodle_user_id: int) -> str:
         if len(self.config.identity_key) < 32:
@@ -359,6 +383,13 @@ class DescopeEnrollment:
             self.config.identity_key.encode(), identity, hashlib.sha256
         ).digest()
         return base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+    def read_binding(self, subject: str) -> str:
+        return hmac.new(
+            self.config.identity_key.encode(),
+            f"nexus:read|{self.config.project_id}|{subject}".encode(),
+            hashlib.sha256,
+        ).hexdigest()
 
     def login_id(self, moodle_user_id: int) -> str:
         overrides = self.config.identity_overrides or {}
@@ -404,7 +435,7 @@ class DescopeEnrollment:
             or context["flow_id"] != self.config.setup_flow_id
             or context["client_marker"] != self.config.link_client_id
             or context["scope"] != "nexus:link"
-            or context["resource"] != "https://union-nexus-mcp.vercel.app/mcp"
+            or context["resource"] != self.setup_resource
             or not self._valid_loopback_redirect(context["redirect_uri"])
         ):
             raise VaultError("Enrollment provider context is invalid")

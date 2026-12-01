@@ -42,11 +42,13 @@ class FakeVault:
             browser_handoff_flow_id="",
             browser_handoff_app_id="TPA" + "a" * 24,
             browser_handoff_plugin_url="https://chatgpt.com/plugins",
+            chatgpt_self_service=False,
         )
         self.expected = {"owner-subject": 101, "friend-subject": 202}
         self.tokens = {}
         self.failure = None
         self.handoff_login_ids = []
+        self.handoff_bindings = []
 
     def expected_moodle_user_id(self, subject):
         return self.expected.get(subject)
@@ -77,10 +79,11 @@ class FakeVault:
             raise self.failure
         self.tokens.pop(subject, None)
 
-    def browser_handoff_token(self, login_id):
+    def browser_handoff_token(self, login_id, *, read_binding=None):
         if self.failure:
             raise self.failure
         self.handoff_login_ids.append(login_id)
+        self.handoff_bindings.append(read_binding)
         return "h" * 48
 
 
@@ -111,10 +114,13 @@ class SharedServerTest(unittest.TestCase):
         scopes=None,
         client_id=None,
         nexus_identity=None,
+        read_binding=None,
     ):
         claims = {"azp": client_id} if client_id else {}
         if nexus_identity is not None:
             claims["nexus_identity"] = nexus_identity
+        if read_binding is not None:
+            claims[self.shared.READ_BINDING_CLAIM] = read_binding
         return self.keys.create_token(
             subject=subject,
             issuer=issuer or self.shared.DESCOPE_ISSUER,
@@ -222,6 +228,29 @@ class SharedServerTest(unittest.TestCase):
             self.shared.PUBLIC_BASE_URL + self.shared.BROWSER_CONTINUE_PATH,
         )
 
+    def test_separate_setup_issuer_cannot_read_and_reader_cannot_link(self):
+        setup_issuer = "https://api.descope.com/fixture-setup"
+        setup_audience = "https://example.com/fixture-setup"
+        reader = self.shared._build_token_verifier(self.keys.public_key)
+        setup = self.shared._build_token_verifier(
+            self.keys.public_key, issuer=setup_issuer, audience=setup_audience
+        )
+        with patch.dict(os.environ, SHARED_ENV, clear=True):
+            self.app = self.shared.build_shared_app(reader, self.vault, setup_token_verifier=setup)
+        launcher_claims = {
+            "client_id": SHARED_ENV["NEXUS_LINK_CLIENT_ID"],
+            "scopes": [self.shared.LINK_SCOPE, self.shared.READ_SCOPE],
+        }
+        setup_token = self.token(issuer=setup_issuer, audience=setup_audience, **launcher_claims)
+        self.assertEqual(self.initialize(setup_token).status_code, 401)
+        self.assertEqual(
+            asyncio.run(self.request("GET", self.shared.LINK_PATH, setup_token)).status_code, 200
+        )
+        reader_cannot_link = self.token(**launcher_claims)
+        self.assertEqual(
+            asyncio.run(self.request("GET", self.shared.LINK_PATH, reader_cannot_link)).status_code, 401
+        )
+
     def test_browser_handoff_carries_only_read_consent_for_configured_client(self):
         self.vault.config.browser_handoff_enabled = True
         self.vault.config.browser_handoff_flow_id = "handoff-flow"
@@ -269,6 +298,14 @@ class SharedServerTest(unittest.TestCase):
         self.assertEqual(parse_qs(target.query)["flow"], ["handoff-flow"])
         self.assertEqual(parse_qs(target.query)["t"], [token])
         self.assertIn("Max-Age=0", forwarded.headers["set-cookie"])
+        self.vault.config.chatgpt_self_service = True
+        self.assertIn("Start Nexus setup", consent(params, with_cookie=False).text)
+        self.assertEqual(consent({**params, "third_party_app_id": "TPA" + "b" * 24}).status_code, 303)
+        self.assertEqual(consent({**params, "third_party_app_id": "not-a-client"}).status_code, 400)
+        self.assertEqual(
+            consent({**params, "oidc_error_redirect_uri": "https://other.example/callback"}).status_code,
+            400,
+        )
 
     def link_token(
         self,
@@ -345,6 +382,7 @@ class SharedServerTest(unittest.TestCase):
 
     def test_browser_handoff_requires_linked_matching_self_service_identity(self):
         self.vault.config.self_service_enabled = True
+        self.vault.config.chatgpt_self_service = True
         self.vault.config.browser_handoff_enabled = True
         self.vault.config.browser_handoff_flow_id = "handoff-flow"
         subject = "U1234567890abcdef"
@@ -366,6 +404,9 @@ class SharedServerTest(unittest.TestCase):
         self.assertEqual(
             self.vault.handoff_login_ids,
             [self.shared._enrollment.login_id(303)],
+        )
+        self.assertEqual(
+            self.vault.handoff_bindings, [self.shared._enrollment.read_binding(subject)]
         )
 
         wrong_identity = self.link_token(
@@ -603,9 +644,13 @@ class SharedServerTest(unittest.TestCase):
         )
 
     def test_two_users_receive_only_their_request_scoped_nexus_data(self):
+        self.vault.config.self_service_enabled = True
+        self.vault.config.chatgpt_self_service = True
+        owner = "U" + "a" * 24
+        friend = "U" + "b" * 24
         self.vault.tokens = {
-            "owner-subject": "a" * 32,
-            "friend-subject": "b" * 32,
+            owner: "a" * 32,
+            friend: "b" * 32,
         }
 
         def moodle_call(client, function, **params):
@@ -639,31 +684,40 @@ class SharedServerTest(unittest.TestCase):
                         "params": {"name": "list_courses", "arguments": {}},
                     }
 
-                    async def call(subject):
+                    async def call(subject, binding_subject=None, scopes=None):
+                        binding = None
+                        if binding_subject is not None:
+                            binding = self.shared._enrollment.read_binding(binding_subject)
+                        jwt = self.token(subject=subject, read_binding=binding, scopes=scopes)
                         return await client.post(
                             self.shared.MCP_PATH,
                             headers={
-                                "Authorization": f"Bearer {self.token(subject=subject)}",
+                                "Authorization": f"Bearer {jwt}",
                                 "Accept": "application/json, text/event-stream",
                             },
                             json=payload,
                         )
 
                     return await asyncio.gather(
-                        call("owner-subject"), call("friend-subject")
+                        call(owner, owner), call(friend, friend),
+                        call(friend, owner), call(friend),
+                        call(friend, friend, [self.shared.READ_SCOPE, self.shared.LINK_SCOPE]),
                     )
 
         with (
             patch("server.MoodleClient.call", moodle_call),
             patch.dict(os.environ, SHARED_ENV, clear=True),
         ):
-            owner, friend = asyncio.run(run())
-        self.assertEqual(owner.status_code, 200)
-        self.assertEqual(friend.status_code, 200)
-        self.assertIn("owner-only", owner.text)
-        self.assertNotIn("friend-only", owner.text)
-        self.assertIn("friend-only", friend.text)
-        self.assertNotIn("owner-only", friend.text)
+            owner_response, friend_response, *denied = asyncio.run(run())
+        self.assertEqual(owner_response.status_code, 200)
+        self.assertEqual(friend_response.status_code, 200)
+        self.assertIn("owner-only", owner_response.text)
+        self.assertNotIn("friend-only", owner_response.text)
+        self.assertIn("friend-only", friend_response.text)
+        self.assertNotIn("owner-only", friend_response.text)
+        for response in denied:
+            self.assertIn("Nexus connector needs authorization", response.text)
+            self.assertNotIn("friend-only", response.text)
 
     def test_shared_http_refuses_owner_credentials_and_missing_vault_config(self):
         with patch.dict(

@@ -6,7 +6,17 @@ Each eligible Union Nexus user should be able to run one setup command, complete
 
 The hosted pilot below uses a manual owner mapping. Keep it available while the new enrollment flow is tested on the review branch and a separate staging endpoint. For the initial release, the launcher is the sign-in and recovery path. Students rerun `link` for a new setup browser or an expired or revoked Nexus credential. A separate email code is unnecessary for this flow.
 
-ChatGPT's live assignment checks exercised the owner-only staging build. The current browser handoff requires the private setup code and pins a single ChatGPT registration. The staging consent flow and vault also enforce a single Descope subject. Before a second student's live test, derive authorization from that student's verified Nexus link and the ChatGPT client's registration for the Nexus resource. Keep enrollment restricted while verifying session reuse and account isolation. The npm `latest` tag still points to the desktop preview.
+The separate **Union Nexus Student Preview** uses automatic ChatGPT client registration and the student's verified Nexus link. The student preview uses its own OAuth read resource and credential vault. Live enrollment with a second Union account is the release gate. The npm `latest` tag still points to the desktop preview.
+
+### Student preview test
+
+On a Mac with Node.js 18+, Python 3.10+, a supported browser, and a ChatGPT account that can add custom MCP servers, run:
+
+```sh
+npx --yes --package=https://union-nexus-mcp-students.vercel.app/nexus-assignments-mcp-0.2.0-student.1.tgz nexus-mcp link
+```
+
+Complete the official Union sign-in and MFA. In the regular browser, open ChatGPT Plugins and add a custom MCP server named **Union Nexus Student Preview**, using `https://union-nexus-mcp-students.vercel.app/mcp` and **OAuth**. Install it and select **Connect** if prompted, then approve read access. Start a new chat with that preview and ask it to list courses and upcoming assignments. Repeat the check from a fresh chat without signing into Union again. Report whether the calls worked and whether all returned courses belong to you, keeping course details out of the test report.
 
 ### Release gates
 
@@ -46,6 +56,7 @@ ChatGPT's live assignment checks exercised the owner-only staging build. The cur
 
 - With the five-minute handoff, one real Union sign-in reached the read-only ChatGPT preview's authorization screen. Selecting Authorize returned `Failed to create consent, denied by rule`. The staging audit recorded the same subject as the successful sign-in and the expected ChatGPT client. The account already had the staging preview owner role. The audit recorded that no policy matched and the default-deny rule blocked consent.
 - Staging consent succeeded with a policy pinned to the registered ChatGPT client and `nexus:read`. The consent flow verifies the handoff, loads the user, and checks the linked owner's subject before showing approval. The staged vault rejects every other subject before loading credentials. A protected staging diagnostic verified the saved Moodle credential and its matching Descope identity without another Union sign-in. Three fresh ChatGPT chats then called the exact live preview and retrieved assignment data. The third succeeded more than ten minutes after the successful OAuth connection, beyond the configured lifetime of the original access token. Staging request logs confirmed all three lookups. The final deployment `dpl_E67Mbe1yRn724QwC7GMJGRzeHtLG` uses the review branch's owner guard and rejected unauthenticated MCP requests. All 84 Python tests, including Chromium, and all 18 Node tests passed locally.
+- On December 1, the student preview used the separate read issuer and vault. Its consent flow validates the provider-resolved ChatGPT callback before verifying the one-time handoff. A disposable OAuth client preserved the account-bound claim in the access token and after refresh. The packaged launcher exercised the signed enrollment flow without a preview code using synthetic Moodle data. A fresh, dynamically registered ChatGPT plugin retrieved its fixture courses and assignments, and a later ChatGPT tool call was denied after unlink. The backend also rejects a valid authorization binding used with another subject and rejects launcher tokens at the MCP endpoint. The real-data student preview is deployed at `dpl_9FXckxsaMRn3fHV4opXGjp76buB9`. The public alias denied anonymous MCP requests and served the expected launcher to a fresh npm cache. All 85 Python tests, including Chromium, and all 18 Node tests passed. Real student sign-in and isolation still need the live test.
 
 ### Configuration under review
 
@@ -57,6 +68,7 @@ ChatGPT's live assignment checks exercised the owner-only staging build. The cur
 - Keep the browser-only consent flow limited to an active setup session. The missing-session screen directs students to the setup browser and has no email or social sign-in controls. Students who closed the setup browser rerun the launcher. An email-code or magic-link flow is outside the initial release.
 - For a private preview, generate the setup secret from at least 32 bytes of cryptographically secure randomness. Store only its SHA-256 digest in `NEXUS_PREVIEW_SETUP_SECRET_SHA256` and supply the secret to the private launcher as `NEXUS_PREVIEW_SETUP_CODE`. A hash of a human-chosen code is unsuitable for the public proof endpoint.
 - For this owner-only ChatGPT preview, set `NEXUS_STAGE_OWNER_SUBJECT_SHA256` to the SHA-256 digest of the verified staging subject. Keep the exact subject check in the staging consent flow and the exact registered ChatGPT client in the staging policy. These controls keep validation private while self-service enrollment remains under review.
+- For the separate student preview, enable `NEXUS_CHATGPT_SELF_SERVICE` and use an empty legacy invite map. Give DCR clients authorization-code access only to the student MCP resource's `nexus:read` scope. Leave explicit consent on. On the consent flow's entry path, validate the provider-resolved `oauthRequest.redirectUrl` against the exact ChatGPT callback pattern before verifying the one-time token. The handoff carries an account-bound claim into the signed access and refresh tokens. The MCP server checks that claim against the authenticated subject before fetching that subject's vault entry. The existing launcher issuer, callback, and setup audience remain separate.
 
 ## Private hosted release
 

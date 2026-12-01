@@ -36,6 +36,7 @@ BLOCKED_CALLBACK_SCHEMES = {
 }
 MAX_LAUNCH_HTML_CHARS = 1_000_000
 HOSTED_BASE_URL = "https://union-nexus-mcp.vercel.app"
+HOSTED_SETUP_RESOURCE = HOSTED_BASE_URL + "/mcp"
 HOSTED_ISSUER = (
     "https://api.descope.com/v1/apps/agentic/"
     "P3Jl0aRvt7UXBxEaLnG2xqKvOJcm/"
@@ -284,7 +285,7 @@ def _oauth_access_token(
         or config["issuer"] != HOSTED_ISSUER
         or config["authorization_endpoint"] != HOSTED_AUTHORIZATION_ENDPOINT
         or config["token_endpoint"] != HOSTED_TOKEN_ENDPOINT
-        or config["resource"] != HOSTED_BASE_URL + "/mcp"
+        or config["resource"] != HOSTED_SETUP_RESOURCE
         or config["scope"] != "nexus:link"
         or config["redirect_uri"] != "http://127.0.0.1/callback"
         or not isinstance(config["client_id"], str)
@@ -661,6 +662,7 @@ def _self_service_link(config: dict) -> None:
                     "Nexus is linked. Finish connector approval in your regular browser.",
                     file=sys.stderr,
                 )
+                print(f"Use {HOSTED_BASE_URL}/mcp as the ChatGPT MCP server URL.", file=sys.stderr)
                 return
             else:
                 print(
