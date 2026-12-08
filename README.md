@@ -2,33 +2,45 @@
 
 Ask ChatGPT or Claude about your Union Nexus courses and coursework. The connector exposes 11 read-only tools.
 
-## Hosted setup
+## Set up the ChatGPT student preview
 
-The hosted connector is in a private pilot. npm currently publishes the desktop preview. See [release status](RELEASE.md) for availability.
+Setup has two parts. The terminal command links your Union Nexus account to the hosted connector. Then you install and connect the plugin in ChatGPT so it can look up your coursework. You sign in to Union once during setup, with no Nexus token to copy.
 
 ### Prerequisites
 
-Use a computer with Node.js 18 or newer, npm, Python 3.10 or newer with `venv` and `pip`, and Chrome or Edge. Use your own Union Nexus account and a ChatGPT or Claude account that supports custom connectors.
+Use a Mac with Node.js 18 or newer, npm, Python 3.10 or newer with `venv` and `pip`, and Chrome or Edge. Sign in to ChatGPT in your regular browser. Your ChatGPT account needs access to **Add custom MCP server**. [ChatGPT custom MCP setup](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
 
-### Connect
+### 1. Link your Union Nexus account
 
-When hosted setup is released, run this command or ask an AI agent to start it for you.
+Open Terminal and run this command, or ask an AI agent to run it for you.
 
 ```sh
-npx nexus-assignments-mcp@latest link
+npx --yes --package=https://union-nexus-mcp-students.vercel.app/nexus-assignments-mcp-0.2.0-student.1.tgz nexus-mcp link
 ```
 
-Complete your Union sign-in and MFA once, and approve storing Nexus access. The launcher opens ChatGPT and Claude in the same setup browser. In each platform you want to use, add **Union Nexus** with OAuth and approve access once. Both platforms use `https://union-nexus-mcp.vercel.app/mcp`. [ChatGPT setup](https://developers.openai.com/api/docs/guides/custom-mcp-server) · [Claude setup](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)
+1. When Terminal asks you to continue, type `LINK` and press Enter.
+2. In the official Union sign-in window, use your Union account and complete MFA. Approve linking your Nexus access when prompted.
+3. Wait for Terminal to say **Nexus is linked**. Continue in the regular browser window the launcher opens.
 
-Open a fresh chat, select Union Nexus, and ask **“List my Nexus courses and the assignments due in the next two weeks.”**
+### 2. Install and connect the plugin in ChatGPT
+
+1. In ChatGPT, open **Plugins**, select **+**, then choose **Add custom MCP server**.
+2. Enter **Union Nexus Student Preview** as the name. Paste `https://union-nexus-mcp-students.vercel.app/mcp` as the MCP server URL and select **OAuth** for authentication.
+3. Review the prompts and save the server. Install the resulting plugin, then select **Connect** if prompted and approve read access. You can use your usual ChatGPT account, even if its email differs from your Union email.
+
+### Test the connection
+
+Open a fresh chat and select **Union Nexus Student Preview**. Ask **“What assignments are due in the next two weeks?”** Once connected, you can use the plugin from ChatGPT with the setup Mac off.
 
 ### Reconnect or unlink
 
-Run `npx nexus-assignments-mcp@latest link` again if you need to connect from a new browser or if Nexus access expires or is revoked. Complete Union sign-in in the setup browser. Run `npx nexus-assignments-mcp@latest unlink` to remove the hosted credential and stop Nexus access from both platforms. You can remove either connector in that platform's settings.
+If **Connect** asks you to start Nexus setup in Terminal, or your Union access expires, rerun step 1 and finish **Connect** in the browser the launcher opens. If you already installed the preview, use its existing entry in **Plugins**.
+
+To remove the Nexus access stored by the preview, run the same command from step 1 with `unlink` in place of `link` and follow the browser prompts. You can remove the plugin from ChatGPT in **Plugins**.
 
 ## Published desktop preview
 
-The desktop preview runs on the computer where you sign in. Use the prerequisites above, then run:
+The desktop preview runs on the computer where you sign in. Install the software listed under Prerequisites, then run:
 
 ```sh
 npx --yes nexus-assignments-mcp@0.1.0 login
