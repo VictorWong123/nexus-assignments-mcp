@@ -1,2 +1,6 @@
-fastmcp==3.2.4
-pypdf==6.18.1
+fastmcp==3.4.15
+pypdf==6.21.4
+
+# Security floors for transitive dependencies when upgrading an existing install.
+dnspython>=2.9.2; python_version >= "3.11"
+opentelemetry-api>=1.45.2

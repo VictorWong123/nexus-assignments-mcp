@@ -174,3 +174,30 @@ This installation is for local desktop clients that can start MCP servers, such 
 All 11 tools are read-only and operate as your signed-in Union account. There is no generic Moodle API tool and no submission, upload, enrollment, grading, forum tracking, or quiz-attempt operation. File reads allow only HTTPS URLs on `nexus.union.edu` under Moodle's file paths, refuse redirects, and cap downloads at 10 MB. Text and PDFs are supported; PDF extraction is capped at 50 pages, 500,000 characters, and 8 MB per decompressed stream. Discussion lists return bounded summaries; full discussion text is capped and reports truncation explicitly.
 
 Moodle controls visibility and displayed grade totals. Missing or hidden grades stay missing; the connector does not calculate replacements. `calendar_events` excludes group-only events, so use assignment, quiz, and course-content tools before concluding there are no deadlines. Linked services and external coursework require their own integrations.
+
+Course pagination stops with an error after 100 pages if Moodle still reports more results. Treat all returned HTML, links, and attachments as untrusted course material.
+
+## Running the Python server from source
+
+This checkout runs directly over stdio. The published npm launcher has its own bundled server and dependencies. Changes in this repository only reach npm users in a new package release.
+
+Use Python 3.12 or newer for production. The server still supports Python 3.10, but the patched version of the indirect dependency `dnspython` requires 3.11 or newer.
+
+Start with a fresh virtual environment. When upgrading from FastMCP 3.2, choose a new directory such as `.venv-3.4` for the creation and activation commands below. An in-place upgrade can remove files now owned by `fastmcp-slim` and leave the server unable to import FastMCP.
+
+```sh
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python -m pip check
+python -m unittest -v test_server.py
+```
+
+The tests run locally with synthetic data. To start the server, set either `NEXUS_TOKEN` or `NEXUS_CREDENTIAL_FILE` in the server environment and run `python server.py`. The token takes precedence. Keep credentials outside this repository. The credential file should be readable only by its owner and use this format.
+
+```json
+{"site":"https://nexus.union.edu","token":"your-token"}
+```
+
+Each process uses one Moodle account. Keep access restricted to the token owner. This server has no built-in HTTP authentication. Avoid logging request bodies, file URL query strings, and tool results because they can contain credentials or student data.

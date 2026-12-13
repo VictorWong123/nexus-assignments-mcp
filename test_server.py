@@ -1,17 +1,26 @@
+import io
 import json
 import os
 import unittest
+from http.client import IncompleteRead
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from fastmcp import Client
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 import server
 from server import (
     MoodleClient,
     NexusError,
-    _NoRedirects,
     _assignments,
     _bounded_posts,
     _content,
     _courses,
+    _NoRedirects,
 )
 
 
@@ -569,6 +578,247 @@ class NexusServerTest(unittest.TestCase):
             "mod_quiz_get_quizzes_by_courses",
         }
         self.assertLessEqual(set(functions), allowed)
+
+    def test_invalid_routes_rejected_before_request(self):
+        client = self.client()
+        for url in (
+            "https://[invalid/pluginfile.php/1/file",
+            "http://nexus.union.edu/pluginfile.php/1/file",
+            "https://user@nexus.union.edu/pluginfile.php/1/file",
+            "https://nexus.union.edu:444/pluginfile.php/1/file",
+            server.SITE + "/pluginfile.php/../other",
+            server.SITE + "/webservice/pluginfile.php/1/%252e%252e%252fother",
+            server.SITE + "/pluginfile.php/1/%5cother",
+            server.SITE + "/pluginfile.php/1/%00file",
+            server.SITE + "/pluginfile.php/1/a\nb",
+        ):
+            with self.subTest(url=url), self.assertRaises(NexusError):
+                client.read_file(url)
+        self.assertIsNone(client.opener.request)
+
+    def test_file_url_encoding_query_and_fragment(self):
+        client = self.client(b"notes", "text/plain")
+        result = client.read_file(
+            server.SITE + "/webservice/pluginfile.php/1/café notes%201.txt"
+            "?forcedownload=1&ToKeN=obsolete&%77stoken=old#top-secret-token"
+        )
+        parts = urlsplit(client.opener.request.full_url)
+        self.assertEqual(parts.path, "/webservice/pluginfile.php/1/caf%C3%A9%20notes%201.txt")
+        self.assertEqual(parts.fragment, "")
+        self.assertEqual(
+            parse_qs(parts.query), {"forcedownload": ["1"], "token": [client.token]}
+        )
+        for secret in (client.token, "obsolete", "old"):
+            self.assertNotIn(secret, result["url"])
+
+    def test_credential_file_validation_and_environment_precedence(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "credentials.json"
+            with patch.dict(os.environ, {"NEXUS_CREDENTIAL_FILE": str(path)}, clear=True):
+                for data in (
+                    [],
+                    None,
+                    {"token": None},
+                    {"token": 7},
+                    {"site": [], "token": "x"},
+                    {"site": "https://example.com", "token": "x"},
+                ):
+                    path.write_text(json.dumps(data), encoding="utf-8")
+                    with self.subTest(data=data), self.assertRaises(NexusError):
+                        server._credentials()
+                path.write_text('{"token":" from-file "}', encoding="utf-8")
+                self.assertEqual(server._credentials(), (server.SITE, "from-file"))
+                os.environ["NEXUS_TOKEN"] = "from-env"
+                self.assertEqual(server._credentials(), (server.SITE, "from-env"))
+
+    def test_bad_api_result_cannot_look_like_an_empty_assignment_list(self):
+        for body in (b"null", b"[]", b"{}", b'{"courses":[null]}', b"[" * 1200 + b"]" * 1200):
+            with (
+                self.subTest(body=body[:20]),
+                self.assertRaisesRegex(NexusError, "invalid response"),
+            ):
+                _assignments(self.client(body), None)
+
+    def test_bounded_course_pagination(self):
+        function = "core_course_get_enrolled_courses_by_timeline_classification"
+        first = {"courses": [{"id": 1}], "nextoffset": 1}
+        for offset in (1, "broken", 2):
+            second = {"courses": [{"id": 2}], "nextoffset": offset}
+            client = _FakeClient([(function, first), (function, second)])
+            with patch.object(server, "MAX_COURSE_PAGES", 2):
+                with (
+                    self.subTest(offset=offset),
+                    self.assertRaisesRegex(NexusError, "pagination"),
+                ):
+                    _courses(client, True)
+            self.assertEqual(len(client.calls), 2)
+
+    def test_redaction_preserves_surrounding_html(self):
+        payload = {
+            "top-secret-token": {"WSToken": "other-secret"},
+            "html": '<a href="/x?token=obsolete">Read notes</a>',
+        }
+        result = self.client(json.dumps(payload).encode()).call(
+            "mod_assign_get_submission_status"
+        )
+        self.assertEqual(result["html"], '<a href="/x?token=[REDACTED]">Read notes</a>')
+        self.assertNotIn("secret", json.dumps(result))
+
+    def test_size_limits_and_transport_exceptions(self):
+        url = server.SITE + "/pluginfile.php/1/notes.txt"
+        client = self.client(b"data", "text/plain")
+        with (
+            patch.object(server, "MAX_FILE_BYTES", 3),
+            self.assertRaisesRegex(NexusError, "limit"),
+        ):
+            client.read_file(url)
+        client.opener.response.headers["Content-Length"] = str(server.MAX_FILE_BYTES + 1)
+        with self.assertRaisesRegex(NexusError, "limit"):
+            client.read_file(url)
+        client.opener.response.headers["Content-Length"] = "5"
+        with self.assertRaisesRegex(NexusError, "incomplete"):
+            client.read_file(url)
+        with (
+            patch.object(server, "MAX_API_RESPONSE_BYTES", 3),
+            self.assertRaisesRegex(NexusError, "limit"),
+        ):
+            client.call("example")
+        with patch.object(
+            client.opener, "open", side_effect=IncompleteRead(b"top-secret-token")
+        ):
+            with self.assertRaisesRegex(NexusError, "^Nexus request failed$"):
+                client.call("example")
+            with self.assertRaisesRegex(NexusError, "^Nexus file request failed$"):
+                client.read_file(url)
+
+    def test_timestamp_overflow_is_handled(self):
+        self.assertIsNone(server._iso(10**40))
+        with self.assertRaises(NexusError):
+            server.calendar_events("0001-01-01T00:00:00+01:00", "0001-01-02T00:00:00Z")
+
+    def test_grade_rows_require_current_user_and_matching_course(self):
+        for row in ({"courseid": 9}, {"userid": 42, "courseid": 10}):
+            client = _FakeClient(
+                [
+                    ("core_webservice_get_site_info", {"userid": 42}),
+                    ("gradereport_user_get_grade_items", {"usergrades": [row]}),
+                ]
+            )
+            with patch.object(server, "MoodleClient", return_value=client):
+                with self.subTest(row=row), self.assertRaisesRegex(NexusError, "unexpected"):
+                    server.course_grades(9)
+
+    def test_calendar_excludes_group_only_events(self):
+        events = [
+            {"id": 1, "courseid": 9, "groupid": 3},
+            {"id": 2, "courseid": 9, "groupid": 0},
+        ]
+        client = _FakeClient([("core_calendar_get_calendar_events", {"events": events})])
+        with patch.object(server, "MoodleClient", return_value=client):
+            result = server.calendar_events("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", 9)
+        self.assertEqual([event["id"] for event in result["events"]], [2])
+
+    def test_real_pdf_extraction_and_limits(self):
+        url = server.SITE + "/pluginfile.php/1/notes.pdf"
+        writer = PdfWriter()
+        page = writer.add_blank_page(300, 300)
+        font = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }
+        )
+        page["/Resources"][NameObject("/Font")] = DictionaryObject({NameObject("/F1"): font})
+        stream = DecodedStreamObject()
+        stream.set_data(b"BT /F1 12 Tf 20 20 Td (Notes) Tj ET")
+        page[NameObject("/Contents")] = stream
+        writer.add_blank_page(300, 300)
+        buf = io.BytesIO()
+        writer.write(buf)
+        client = self.client(buf.getvalue(), "application/pdf")
+        result = client.read_file(url)
+        self.assertEqual(result["type"], "pdf")
+        self.assertEqual(result["content"], "Notes\n\n")
+        with (
+            patch.object(server, "MAX_PDF_TEXT_CHARS", 6),
+            self.assertRaisesRegex(NexusError, "text"),
+        ):
+            client.read_file(url)
+        with (
+            patch.object(server, "MAX_PDF_PAGES", 1),
+            self.assertRaisesRegex(NexusError, "page"),
+        ):
+            client.read_file(url)
+
+
+class MCPIntegrationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_all_tools_with_synthetic_moodle_responses(self):
+        examples = {
+            "list_courses": ({}, "courses"),
+            "list_assignments": ({"course_ids": [9]}, "assignments"),
+            "assignment_status": ({"assignment_id": 7}, "lastattempt"),
+            "course_contents": ({"course_id": 9}, "sections"),
+            "read_file": ({"url": server.SITE + "/pluginfile.php/1/a.txt"}, "content"),
+            "grade_overview": ({}, "grades"),
+            "course_grades": ({"course_id": 9}, "grade_items"),
+            "calendar_events": (
+                {"start": "2026-01-01T00:00:00Z", "end": "2026-01-02T00:00:00Z"},
+                "events",
+            ),
+            "list_discussions": ({"course_id": 9}, "forums"),
+            "read_discussion": ({"discussion_id": 5}, "posts"),
+            "list_quizzes": ({"course_id": 9}, "quizzes"),
+        }
+        responses = {
+            "core_course_get_enrolled_courses_by_timeline_classification": {
+                "courses": [{"id": 9}]
+            },
+            "mod_assign_get_assignments": {"courses": []},
+            "mod_assign_get_submission_status": {"lastattempt": {"status": "submitted"}},
+            "core_course_get_contents": [{"id": 1, "modules": None}],
+            "core_webservice_get_site_info": {"userid": 42},
+            "gradereport_overview_get_course_grades": {"grades": []},
+            "gradereport_user_get_grade_items": {"usergrades": []},
+            "core_calendar_get_calendar_events": {"events": []},
+            "mod_forum_get_forums_by_courses": [],
+            "mod_forum_get_discussion_posts": {"posts": []},
+            "mod_quiz_get_quizzes_by_courses": {"quizzes": []},
+        }
+
+        def respond(request, timeout):
+            self.assertEqual(timeout, server.REQUEST_TIMEOUT_SECONDS)
+            if request.get_method() == "GET":
+                self.assertEqual(
+                    request.full_url,
+                    server.SITE + "/webservice/pluginfile.php/1/a.txt?token=test-secret",
+                )
+                return _Response(b"sample test-secret", "text/plain")
+            self.assertEqual(request.full_url, server.API_URL)
+            params = parse_qs(request.data.decode())
+            self.assertEqual(params["wstoken"], ["test-secret"])
+            name = params["wsfunction"][0]
+            if name == "mod_assign_get_assignments":
+                self.assertEqual(params["courseids[0]"], ["9"])
+            if name == "mod_assign_get_submission_status":
+                self.assertEqual(params["assignid"], ["7"])
+                self.assertNotIn("userid", params)
+            return _Response(json.dumps(responses[name]).encode())
+
+        with (
+            patch.dict(os.environ, {"NEXUS_TOKEN": "test-secret"}),
+            patch.object(server, "build_opener") as opener,
+        ):
+            opener.return_value.open.side_effect = respond
+            async with Client(server.mcp) as client:
+                tools = await client.list_tools()
+                self.assertEqual({tool.name for tool in tools}, set(examples))
+                self.assertTrue(all(tool.annotations.readOnlyHint for tool in tools))
+                for name, (args, key) in examples.items():
+                    with self.subTest(name=name):
+                        result = await client.call_tool(name, args)
+                        self.assertIn(key, result.structured_content)
+                        self.assertNotIn("test-secret", str(result))
 
 
 if __name__ == "__main__":
